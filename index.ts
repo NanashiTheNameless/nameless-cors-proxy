@@ -1,5 +1,5 @@
 import { proxyConfig } from './config'
-import { ADMIN_PATH, checkAccessList, handleAdminRequest, isValidAdminToken } from './lib/access'
+import { ADMIN_PATH, type AccessListStore, checkAccessList, handleAdminRequest, isValidAdminToken } from './lib/access'
 import { getAutomatedClientReason, getClientNetwork } from './lib/clients'
 import { parseIp, rateLimitKey } from './lib/ip'
 import { type RequestLog, describeTarget, parseLogLevel, writeRequestLog } from './lib/log'
@@ -100,6 +100,7 @@ interface Env {
   // Bearer token for the access-list admin API; the API is off while unset.
   ADMIN_TOKEN?: string
   ACCESS_LIST?: KVNamespace
+  ACCESS_LIST_STORE?: DurableObjectNamespace<AccessListStore>
   RATE_LIMITER?: RateLimit
   LOG_LEVEL?: string
 }
@@ -1020,16 +1021,7 @@ async function handle (
   const rejectionHeaders = allowedOrigin != null ? createCorsHeaders(allowedOrigin.origin) : {}
   const clientAddress = parseIp(clientIp)
 
-  // 1. Ban list (cached in memory; at most one KV read per isolate per minute).
-  const access = await checkAccessList(env.ACCESS_LIST, clientAddress)
-
-  if (access.kind === 'banned') {
-    log.outcome = 'banned'
-    log.reason = access.entry.target
-    return textResponse('Your IP address is banned from this proxy.', 403, rejectionHeaders)
-  }
-
-  // 2. Rate limit per IPv4 address / IPv6 /64.
+  // 1. Rate limit per IPv4 address / IPv6 /64.
   if (env.RATE_LIMITER !== undefined) {
     const { success } = await env.RATE_LIMITER.limit({ key: rateLimitKey(clientAddress, clientIp) })
 
@@ -1042,8 +1034,9 @@ async function handle (
     }
   }
 
-  // 3. Admin API (after the ban and rate-limit checks so the token cannot be
-  // brute-forced faster than the rate limit, before the bot checks so curl works).
+  // 2. Admin API: after the rate limit so the token cannot be brute-forced
+  // quickly; before the ban and bot checks so curl works and a banned admin can
+  // still unban themselves.
   if (url.pathname === ADMIN_PATH) {
     if (!(await isValidAdminToken(request, env.ADMIN_TOKEN))) {
       log.outcome = 'admin_denied'
@@ -1051,7 +1044,16 @@ async function handle (
     }
 
     log.outcome = 'admin'
-    return await handleAdminRequest(request, env.ACCESS_LIST)
+    return await handleAdminRequest(request, env.ACCESS_LIST, env.ACCESS_LIST_STORE)
+  }
+
+  // 3. Ban list (cached in memory; at most one KV read per isolate per minute).
+  const access = await checkAccessList(env.ACCESS_LIST, clientAddress)
+
+  if (access.kind === 'banned') {
+    log.outcome = 'banned'
+    log.reason = access.entry.target
+    return textResponse('Your IP address is banned from this proxy.', 403, rejectionHeaders)
   }
 
   // 4. Datacenter, AI and other automated clients, unless explicitly allowed.
@@ -1132,6 +1134,8 @@ async function handle (
     origin
   }), corsHeaders)
 }
+
+export { AccessListStore } from './lib/access'
 
 export default {
   async fetch (request: Request, env: Env): Promise<Response> {

@@ -4,8 +4,8 @@
 
 Every request (except `/robots.txt` and `/favicon.ico`) passes these checks in order:
 
-1. **Ban list**: IPs or CIDR ranges in the `ACCESS_LIST` KV namespace get a 403.
-2. **Rate limit**: 120 requests per minute per IPv4 address or IPv6 /64 (`[[ratelimits]]` in `wrangler.toml`).
+1. **Rate limit**: 120 requests per minute per IPv4 address or IPv6 /64 (`[[ratelimits]]` in `wrangler.toml`).
+2. **Ban list**: IPs or CIDR ranges in the `ACCESS_LIST` KV namespace get a 403.
 3. **Automated clients**: rejected unless the IP is on the allow list:
    - datacenter/hosting/cloud networks (ASN list and AS-organization keywords in `config.ts`), which also covers most commercial VPNs;
    - Cloudflare Workers (`CF-Worker` header), signed AI agents (`Signature-Agent`), and Cloudflare verified bots where Bot Management is available;
@@ -45,8 +45,10 @@ curl -H "Authorization: Bearer $ADMIN_TOKEN" -X POST https://cors.namelessnanash
 ```
 
 Ban IPv6 clients by /64 or wider; one address is trivial to rotate. Changes take up to about two
-minutes to reach every location (KV propagation plus a 60-second in-memory cache). If you ban
-yourself, edit the `access-list` key directly with `wrangler kv key get/put --binding ACCESS_LIST`.
+minutes to reach every location (KV propagation plus a 60-second in-memory cache). The admin API
+skips the ban check, so you can unban yourself through it. Make changes only through the API: it
+writes through the `AccessListStore` Durable Object, which holds the authoritative list and would
+overwrite hand edits to the KV copy on its next change.
 
 ## Logging
 

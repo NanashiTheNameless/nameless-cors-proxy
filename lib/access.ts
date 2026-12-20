@@ -1,11 +1,15 @@
-// IP ban/allow list stored as one JSON document in Workers KV.
+// IP ban/allow list.
 //
-// One document (rather than one key per IP) keeps lookups to a single KV read
-// per isolate per CACHE_TTL_MS instead of one read per request, and lets entries
-// be CIDR ranges. Allow entries exempt an address from the automated-client
+// Enforcement reads one JSON document from Workers KV, cached per isolate, so
+// lookups cost a single KV read per isolate per CACHE_TTL_MS rather than one per
+// request, and entries can be CIDR ranges. KV has no compare-and-swap, so
+// changes go through the AccessListStore Durable Object: it holds the
+// authoritative copy, applies changes one at a time, and publishes each result
+// to KV. Two concurrent admin changes therefore cannot overwrite each other. Allow entries exempt an address from the automated-client
 // checks (datacenter/AI/bot), e.g. for your own server; they do not bypass bans
 // or rate limiting.
 
+import { DurableObject } from 'cloudflare:workers'
 import { type IpAddress, type IpRange, ipInRange, parseIpRange } from './ip'
 
 export const ACCESS_LIST_KEY = 'access-list'
@@ -258,22 +262,62 @@ function applyChange (document: AccessListDocument, change: AdminChange, now: nu
   return { ...document, [key]: remaining }
 }
 
-// GET lists entries. POST {"action","target","reason?","ttlSeconds?"} changes one.
-// Writes reach other isolates within about two minutes (KV propagation plus
-// the per-isolate cache).
-export async function handleAdminRequest (request: Request, kv: KVNamespace | undefined): Promise<Response> {
-  if (kv === undefined) {
-    return jsonResponse({ error: 'ACCESS_LIST KV binding is not configured.' }, 501)
+interface AccessListStoreEnv {
+  ACCESS_LIST?: KVNamespace
+}
+
+const STORE_DOCUMENT_KEY = 'document'
+
+// Single writer for the access list (one instance, addressed by name).
+export class AccessListStore extends DurableObject<AccessListStoreEnv> {
+  private async currentDocument (): Promise<AccessListDocument> {
+    const stored = await this.ctx.storage.get<AccessListDocument>(STORE_DOCUMENT_KEY)
+
+    if (stored !== undefined) {
+      return normalizeDocument(stored)
+    }
+
+    // First use: adopt whatever is already in KV.
+    return this.env.ACCESS_LIST !== undefined ? await readDocument(this.env.ACCESS_LIST) : emptyDocument()
   }
 
-  if (request.method === 'GET') {
-    const document = await readDocument(kv)
+  async list (): Promise<AccessListDocument> {
+    const document = await this.currentDocument()
     const now = Date.now()
 
-    return jsonResponse({
-      bans: pruneExpired(document.bans, now),
-      allows: pruneExpired(document.allows, now)
+    return { bans: pruneExpired(document.bans, now), allows: pruneExpired(document.allows, now) }
+  }
+
+  async apply (change: AdminChange): Promise<AccessListDocument> {
+    // blockConcurrencyWhile also holds other calls across the KV write, so
+    // publishes reach KV in the same order the changes were applied.
+    return await this.ctx.blockConcurrencyWhile(async () => {
+      const updated = applyChange(await this.currentDocument(), change, Date.now())
+
+      await this.ctx.storage.put(STORE_DOCUMENT_KEY, updated)
+      await this.env.ACCESS_LIST?.put(ACCESS_LIST_KEY, JSON.stringify(updated))
+
+      return updated
     })
+  }
+}
+
+// GET lists entries. POST {"action","target","reason?","ttlSeconds?"} changes one.
+// Writes reach every location within about two minutes (KV propagation plus
+// the per-isolate cache).
+export async function handleAdminRequest (
+  request: Request,
+  kv: KVNamespace | undefined,
+  store: DurableObjectNamespace<AccessListStore> | undefined
+): Promise<Response> {
+  if (kv === undefined || store === undefined) {
+    return jsonResponse({ error: 'ACCESS_LIST and ACCESS_LIST_STORE bindings are required.' }, 501)
+  }
+
+  const writer = store.get(store.idFromName('global'))
+
+  if (request.method === 'GET') {
+    return jsonResponse(await writer.list())
   }
 
   if (request.method !== 'POST') {
@@ -294,11 +338,8 @@ export async function handleAdminRequest (request: Request, kv: KVNamespace | un
     return jsonResponse({ error: change }, 400)
   }
 
-  const now = Date.now()
-  const updated = applyChange(await readDocument(kv), change, now)
-
-  await kv.put(ACCESS_LIST_KEY, JSON.stringify(updated))
-  cached = { list: compile(updated), loadedAtMs: now }
+  const updated = await writer.apply(change)
+  cached = { list: compile(updated), loadedAtMs: Date.now() }
 
   return jsonResponse({ ok: true, change, bans: updated.bans, allows: updated.allows })
 }

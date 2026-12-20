@@ -28,6 +28,15 @@ LOG_LEVEL="all"
 [[kv_namespaces]]
 binding="ACCESS_LIST"
 
+# Single writer for ban/allow-list changes; enforcement reads the KV copy.
+[[durable_objects.bindings]]
+name="ACCESS_LIST_STORE"
+class_name="AccessListStore"
+
+[[migrations]]
+tag="v1"
+new_sqlite_classes=["AccessListStore"]
+
 # Per-IP (IPv6: per-/64) rate limit, counted per Cloudflare location.
 # period must be 10 or 60 seconds. namespace_id is any integer unique to your account.
 [[ratelimits]]

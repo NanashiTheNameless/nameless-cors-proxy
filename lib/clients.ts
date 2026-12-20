@@ -92,8 +92,15 @@ function getBotReason (request: Request): AutomatedClientReason | null {
     return 'blocked_user_agent'
   }
 
+  // Chromium copies User-Agent onto CORS preflights but not client hints
+  // (services/network/cors/preflight_controller.cc), so preflights are exempt.
+  // The actual request that follows is still checked.
+  const isPreflight =
+    request.method === 'OPTIONS' && request.headers.has('Access-Control-Request-Method')
+
   if (
     config.requireClientHintsForChromium &&
+    !isPreflight &&
     normalizedUserAgent.includes('chrome/') &&
     !request.headers.has('Sec-CH-UA')
   ) {
