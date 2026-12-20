@@ -2,12 +2,16 @@
 #
 # Optional RELAY_SECRET secret enables retrying 525 hops through relay/:
 #   wrangler secret put RELAY_SECRET
+#
+# Optional ADMIN_TOKEN secret enables the /__admin/access-list ban API:
+#   wrangler secret put ADMIN_TOKEN
 
 name="nameless-cors-proxy"
 main="index.ts"
 compatibility_date="2026-02-24"
 
 workers_dev=false
+preview_urls=false
 
 send_metrics=false
 
@@ -15,8 +19,28 @@ send_metrics=false
 pattern="cors.namelessnanashi.dev/*"
 zone_name="namelessnanashi.dev"
 
+[vars]
+# "all" logs every request, "denied" only rejected/failed ones, "none" nothing.
+LOG_LEVEL="all"
+
+# IP ban/allow list. With no id, `wrangler deploy` creates the namespace and
+# fills the id in on first deploy.
+[[kv_namespaces]]
+binding="ACCESS_LIST"
+
+# Per-IP (IPv6: per-/64) rate limit, counted per Cloudflare location.
+# period must be 10 or 60 seconds. namespace_id is any integer unique to your account.
+[[ratelimits]]
+name="RATE_LIMITER"
+namespace_id="1001"
+simple={ limit=120, period=60 }
+
 [observability]
-enabled=false
+enabled=true
+head_sampling_rate=1
+
+[observability.logs]
+invocation_logs=false
 
 [placement]
 mode="smart"

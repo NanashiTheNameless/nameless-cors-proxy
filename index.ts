@@ -1,4 +1,8 @@
 import { proxyConfig } from './config'
+import { ADMIN_PATH, checkAccessList, handleAdminRequest, isValidAdminToken } from './lib/access'
+import { getAutomatedClientReason, getClientNetwork } from './lib/clients'
+import { parseIp, rateLimitKey } from './lib/ip'
+import { type RequestLog, describeTarget, parseLogLevel, writeRequestLog } from './lib/log'
 
 const ALLOWED_METHODS = 'GET,HEAD,POST,OPTIONS'
 const ALLOWED_PROTOCOLS = new Set(['http:', 'https:'])
@@ -13,6 +17,15 @@ const RARE_WARNING_PROBABILITY = 0.1
 const NO_STORE_CACHE_CONTROL = 'no-store'
 const FETCH_METADATA_VARY_VALUE =
   'Origin, Sec-Fetch-Site, Sec-Fetch-Mode, Sec-Fetch-Dest'
+const ROBOTS_TXT = `# This is an access-restricted CORS proxy. No crawling, indexing, AI training,
+# AI input or any other automated use is permitted.
+User-agent: *
+Content-Signal: search=no, ai-input=no, ai-train=no
+Disallow: /
+`
+const X_ROBOTS_TAG = 'noindex, nofollow, noarchive, nosnippet, noimageindex, noai, noimageai'
+const RATE_LIMIT_PERIOD_SECONDS = '60'
+const MAX_REMEMBERED_RELAY_HOSTS = 512
 const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <rect width="64" height="64" rx="22" fill="#000"/>
 </svg>`
@@ -84,7 +97,15 @@ const BLOCKED_TARGET_HOSTNAME_SUFFIXES = [
 
 interface Env {
   RELAY_SECRET?: string
+  // Bearer token for the access-list admin API; the API is off while unset.
+  ADMIN_TOKEN?: string
+  ACCESS_LIST?: KVNamespace
+  RATE_LIMITER?: RateLimit
+  LOG_LEVEL?: string
 }
+
+// Hostname -> time until which hops to it go straight to the relay.
+const relayHosts = new Map<string, number>()
 
 type TargetUrlState =
   | { kind: 'absent' }
@@ -331,20 +352,6 @@ function htmlResponse (
   })
 }
 
-function svgResponse (
-  body: string | null,
-  headers: Record<string, string> = {}
-) {
-  return new Response(body, {
-    status: 200,
-    headers: {
-      'cache-control': 'public, max-age=86400',
-      'content-type': 'image/svg+xml;charset=UTF-8',
-      ...headers
-    }
-  })
-}
-
 function getTargetUrlState (requestUrl: URL): TargetUrlState {
   if (!requestUrl.searchParams.has('url')) {
     return { kind: 'absent' }
@@ -458,19 +465,27 @@ function shouldRenderHtml (request: Request): boolean {
   )
 }
 
-function hasBrowserFetchMetadata (request: Request): boolean {
+function hasBrowserFetchMetadata (request: Request, origin: URL): boolean {
   const fetchSite = request.headers.get('Sec-Fetch-Site')
   const fetchMode = request.headers.get('Sec-Fetch-Mode')
   const fetchDest = request.headers.get('Sec-Fetch-Dest')
 
-  return (
-    fetchSite !== null &&
-    fetchMode !== null &&
-    fetchDest !== null &&
-    ALLOWED_FETCH_METADATA_SITES.has(fetchSite) &&
-    ALLOWED_FETCH_METADATA_MODES.has(fetchMode) &&
-    fetchDest === ALLOWED_FETCH_METADATA_DEST
-  )
+  if (
+    fetchSite === null ||
+    fetchMode === null ||
+    fetchDest === null ||
+    !ALLOWED_FETCH_METADATA_SITES.has(fetchSite) ||
+    !ALLOWED_FETCH_METADATA_MODES.has(fetchMode) ||
+    fetchDest !== ALLOWED_FETCH_METADATA_DEST
+  ) {
+    return false
+  }
+
+  // A browser derives Sec-Fetch-Site from the same origin it puts in Origin, so
+  // the two must agree; hand-written headers often get this wrong.
+  const isSameOrigin = origin.hostname.toLowerCase() === PROXY_HOSTNAME && origin.protocol === 'https:'
+
+  return isSameOrigin ? fetchSite === 'same-origin' : fetchSite === 'same-site'
 }
 
 function getBrowserMetadataRequiredMessage (): string {
@@ -537,24 +552,38 @@ function createDownstreamHeaders (upstreamResponse: Response, origin: string): H
   return headers
 }
 
-// Outbound fetches from this zone fail with 525 for some Cloudflare-fronted
-// hosts (github.com, api.github.com) while the same fetch from workers.dev
-// succeeds, so those hops are retried once through the relay Worker.
-async function fetchUpstream (
-  url: URL,
-  init: { method: string, headers: Headers, body: ArrayBuffer | null },
-  env: Env
-): Promise<Response> {
-  const response = await fetch(url.toString(), { ...init, redirect: 'manual' })
+interface UpstreamInit {
+  method: string
+  headers: Headers
+  body: ArrayBuffer | null
+}
 
-  if (!RELAY_RETRY_STATUSES.has(response.status) || !env.RELAY_SECRET) {
-    return response
+function shouldUseRelay (hostname: string, now: number): boolean {
+  const until = relayHosts.get(hostname)
+
+  if (until === undefined) {
+    return false
   }
 
-  await response.body?.cancel()
+  if (until <= now) {
+    relayHosts.delete(hostname)
+    return false
+  }
 
+  return true
+}
+
+function rememberRelayHost (hostname: string, now: number): void {
+  if (relayHosts.size >= MAX_REMEMBERED_RELAY_HOSTS) {
+    relayHosts.clear()
+  }
+
+  relayHosts.set(hostname, now + proxyConfig.relayHostMemoryMs)
+}
+
+async function fetchViaRelay (url: URL, init: UpstreamInit, secret: string): Promise<Response> {
   const relayHeaders = new Headers(init.headers)
-  relayHeaders.set(RELAY_SECRET_HEADER, env.RELAY_SECRET)
+  relayHeaders.set(RELAY_SECRET_HEADER, secret)
   relayHeaders.set(RELAY_TARGET_HEADER, url.toString())
 
   return await fetch(proxyConfig.relayUrl, {
@@ -562,6 +591,35 @@ async function fetchUpstream (
     headers: relayHeaders,
     redirect: 'manual'
   })
+}
+
+// Outbound fetches from this zone fail with 525 for some Cloudflare-fronted
+// hosts (github.com, api.github.com) while the same fetch from workers.dev
+// succeeds, so those hops are retried through the relay Worker. Hosts that
+// needed the relay are remembered per isolate and sent straight to it, which
+// saves a failed TLS handshake and a wasted subrequest on every later request.
+async function fetchUpstream (
+  url: URL,
+  init: UpstreamInit,
+  env: Env
+): Promise<{ response: Response, viaRelay: boolean }> {
+  const hostname = url.hostname.toLowerCase()
+  const now = Date.now()
+
+  if (env.RELAY_SECRET && shouldUseRelay(hostname, now)) {
+    return { response: await fetchViaRelay(url, init, env.RELAY_SECRET), viaRelay: true }
+  }
+
+  const response = await fetch(url.toString(), { ...init, redirect: 'manual' })
+
+  if (!RELAY_RETRY_STATUSES.has(response.status) || !env.RELAY_SECRET) {
+    return { response, viaRelay: false }
+  }
+
+  await response.body?.cancel()
+  rememberRelayHost(hostname, now)
+
+  return { response: await fetchViaRelay(url, init, env.RELAY_SECRET), viaRelay: true }
 }
 
 function renderStatusPage (lines: string[]): string {
@@ -784,192 +842,319 @@ function publicErrorResponse (request: Request, targetUrlState: TargetUrlState):
   return getTextErrorResponse(targetUrlState)
 }
 
-export default {
-  async fetch (request: Request, env: Env) {
-    const url = new URL(request.url)
+function infoResponse (json: string, corsHeaders: Record<string, string>): Response {
+  return new Response(json, {
+    status: 200,
+    headers: {
+      'cache-control': NO_STORE_CACHE_CONTROL,
+      'content-type': 'application/json;charset=UTF-8',
+      ...corsHeaders
+    }
+  })
+}
 
-    if (url.pathname === '/favicon.ico') {
-      if (request.method === 'GET') {
-        return svgResponse(FAVICON_SVG)
+function handleOptions (request: Request, corsHeaders: Record<string, string>): Response {
+  if (
+    request.headers.get('Origin') !== null &&
+    request.headers.get('Access-Control-Request-Method') !== null
+  ) {
+    return new Response(null, {
+      headers: {
+        'cache-control': NO_STORE_CACHE_CONTROL,
+        ...corsHeaders,
+        'Access-Control-Allow-Headers':
+          request.headers.get('Access-Control-Request-Headers') ?? '*'
       }
+    })
+  }
 
-      if (request.method === 'HEAD') {
-        return svgResponse(null)
-      }
+  return new Response(null, {
+    headers: {
+      'cache-control': NO_STORE_CACHE_CONTROL,
+      Allow: ALLOWED_METHODS
+    }
+  })
+}
 
-      return createMethodNotAllowedResponse()
+function staticResponse (
+  request: Request,
+  body: string,
+  contentType: string,
+  cacheControl: string
+): Response {
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return createMethodNotAllowedResponse()
+  }
+
+  return new Response(request.method === 'GET' ? body : null, {
+    status: 200,
+    headers: { 'cache-control': cacheControl, 'content-type': contentType }
+  })
+}
+
+async function proxyRequest (
+  request: Request,
+  targetUrl: URL,
+  origin: string,
+  corsHeaders: Record<string, string>,
+  env: Env,
+  log: RequestLog
+): Promise<Response> {
+  const upstreamHeaders = createUpstreamHeaders(request)
+  const hasBody = request.method !== 'GET' && request.method !== 'HEAD'
+
+  let body: ArrayBuffer | null = null
+
+  if (hasBody) {
+    const declaredLength = Number(request.headers.get('Content-Length') ?? '')
+
+    if (Number.isFinite(declaredLength) && declaredLength > MAX_REQUEST_BODY_BYTES) {
+      log.outcome = 'bad_request'
+      log.reason = 'body_too_large'
+      return textResponse(getErrorMessage('Request body too large.'), 413, corsHeaders)
     }
 
-    const targetUrlState = getTargetUrlState(url)
-    const allowedOrigin = getAllowedOrigin(request)
+    // Buffered rather than streamed so the body can be replayed across a
+    // 307/308 redirect, and so an unbounded upload cannot be relayed.
+    body = await request.arrayBuffer()
 
-    if (allowedOrigin == null) {
-      return publicErrorResponse(request, targetUrlState)
+    if (body.byteLength > MAX_REQUEST_BODY_BYTES) {
+      log.outcome = 'bad_request'
+      log.reason = 'body_too_large'
+      return textResponse(getErrorMessage('Request body too large.'), 413, corsHeaders)
+    }
+  }
+
+  let currentUrl = targetUrl
+  let currentMethod = request.method
+  let currentBody = body
+
+  for (let hop = 0; hop <= MAX_UPSTREAM_REDIRECTS; hop++) {
+    log.target = describeTarget(currentUrl)
+
+    let upstream: { response: Response, viaRelay: boolean }
+
+    try {
+      upstream = await fetchUpstream(currentUrl, {
+        method: currentMethod,
+        headers: upstreamHeaders,
+        body: currentBody
+      }, env)
+    } catch (error) {
+      log.outcome = 'upstream_error'
+      log.reason = String(error).slice(0, 300)
+      return textResponse(getErrorMessage('Upstream request failed.'), 502, corsHeaders)
     }
 
-    const origin = allowedOrigin.origin
-    const corsHeaders = createCorsHeaders(origin)
+    const upstreamResponse = upstream.response
+    log.upstreamStatus = upstreamResponse.status
+    log.viaRelay = upstream.viaRelay || undefined
 
-    switch (targetUrlState.kind) {
-      case 'missing':
-        return textResponse(getMissingUrlMessage(), 400, corsHeaders)
-      case 'invalid':
-        return textResponse(getInvalidUrlMessage(), 400, corsHeaders)
-      case 'unsupported':
-        return textResponse(getUnsupportedUrlMessage(), 403, corsHeaders)
-      case 'blocked':
-        return textResponse(getBlockedUrlMessage(), 403, corsHeaders)
-      case 'absent':
-        break
-      case 'valid':
-        break
-    }
+    const location = upstreamResponse.headers.get('Location')
 
-    function infoResponse (json: string) {
-      return new Response(json, {
-        status: 200,
-        headers: {
-          'cache-control': NO_STORE_CACHE_CONTROL,
-          'content-type': 'application/json;charset=UTF-8',
-          ...corsHeaders
-        }
+    if (!REDIRECT_STATUSES.has(upstreamResponse.status) || location === null) {
+      log.outcome = 'proxied'
+      return new Response(upstreamResponse.body, {
+        status: upstreamResponse.status,
+        statusText: upstreamResponse.statusText,
+        headers: createDownstreamHeaders(upstreamResponse, origin)
       })
     }
 
-    async function handleOptions (request: Request) {
-      if (
-        request.headers.get('Origin') !== null &&
-        request.headers.get('Access-Control-Request-Method') !== null
-      ) {
-        return new Response(null, {
-          headers: {
-            'cache-control': NO_STORE_CACHE_CONTROL,
-            ...corsHeaders,
-            'Access-Control-Allow-Headers':
-              request.headers.get('Access-Control-Request-Headers') ?? '*'
-          }
-        })
-      }
+    await upstreamResponse.body?.cancel()
 
-      return new Response(null, {
-        headers: {
-          'cache-control': NO_STORE_CACHE_CONTROL,
-          Allow: ALLOWED_METHODS
-        }
+    let nextUrl: URL
+
+    try {
+      nextUrl = new URL(location, currentUrl)
+    } catch {
+      log.outcome = 'upstream_error'
+      log.reason = 'invalid_redirect'
+      return textResponse(getErrorMessage('Upstream returned an invalid redirect.'), 502, corsHeaders)
+    }
+
+    // Every hop is revalidated; otherwise a permitted target could redirect
+    // the proxy into a private or reserved host.
+    if (!isAllowedTargetUrl(nextUrl) || isBlockedTargetUrl(nextUrl)) {
+      log.outcome = 'blocked_target'
+      log.reason = 'redirect_to_blocked_host'
+      log.target = describeTarget(nextUrl)
+      return textResponse(getBlockedUrlMessage(), 403, corsHeaders)
+    }
+
+    if (upstreamResponse.status === 303 ||
+      ((upstreamResponse.status === 301 || upstreamResponse.status === 302) &&
+        currentMethod === 'POST')) {
+      currentMethod = 'GET'
+      currentBody = null
+      upstreamHeaders.delete('content-type')
+    }
+
+    currentUrl = nextUrl
+  }
+
+  log.outcome = 'upstream_error'
+  log.reason = 'too_many_redirects'
+  return textResponse(getErrorMessage('Too many redirects from the target URL.'), 502, corsHeaders)
+}
+
+async function handle (
+  request: Request,
+  env: Env,
+  url: URL,
+  clientIp: string,
+  network: ReturnType<typeof getClientNetwork>,
+  log: RequestLog
+): Promise<Response> {
+  // Static routes are answered before any check so crawlers always see robots.txt.
+  if (url.pathname === '/robots.txt') {
+    return staticResponse(request, ROBOTS_TXT, 'text/plain;charset=UTF-8', 'public, max-age=86400')
+  }
+
+  if (url.pathname === '/favicon.ico') {
+    return staticResponse(request, FAVICON_SVG, 'image/svg+xml;charset=UTF-8', 'public, max-age=604800')
+  }
+
+  const allowedOrigin = getAllowedOrigin(request)
+  // CORS headers on rejections let an allowed site show its user why.
+  const rejectionHeaders = allowedOrigin != null ? createCorsHeaders(allowedOrigin.origin) : {}
+  const clientAddress = parseIp(clientIp)
+
+  // 1. Ban list (cached in memory; at most one KV read per isolate per minute).
+  const access = await checkAccessList(env.ACCESS_LIST, clientAddress)
+
+  if (access.kind === 'banned') {
+    log.outcome = 'banned'
+    log.reason = access.entry.target
+    return textResponse('Your IP address is banned from this proxy.', 403, rejectionHeaders)
+  }
+
+  // 2. Rate limit per IPv4 address / IPv6 /64.
+  if (env.RATE_LIMITER !== undefined) {
+    const { success } = await env.RATE_LIMITER.limit({ key: rateLimitKey(clientAddress, clientIp) })
+
+    if (!success) {
+      log.outcome = 'rate_limited'
+      return textResponse('Too many requests. Slow down.', 429, {
+        ...rejectionHeaders,
+        'Retry-After': RATE_LIMIT_PERIOD_SECONDS
       })
     }
+  }
 
-    if (request.method === 'OPTIONS') {
-      return await handleOptions(request)
+  // 3. Admin API (after the ban and rate-limit checks so the token cannot be
+  // brute-forced faster than the rate limit, before the bot checks so curl works).
+  if (url.pathname === ADMIN_PATH) {
+    if (!(await isValidAdminToken(request, env.ADMIN_TOKEN))) {
+      log.outcome = 'admin_denied'
+      return new Response(null, { status: 404, headers: { 'cache-control': NO_STORE_CACHE_CONTROL } })
     }
 
-    if (!isAllowedMethod(request.method)) {
-      return createMethodNotAllowedResponse(corsHeaders)
-    }
+    log.outcome = 'admin'
+    return await handleAdminRequest(request, env.ACCESS_LIST)
+  }
 
-    if (targetUrlState.kind === 'valid' && !hasBrowserFetchMetadata(request)) {
+  // 4. Datacenter, AI and other automated clients, unless explicitly allowed.
+  if (access.kind !== 'allowed') {
+    const automatedReason = getAutomatedClientReason(request, network)
+
+    if (automatedReason !== null) {
+      log.outcome = 'automated_client'
+      log.reason = automatedReason
+      return textResponse(
+        getErrorMessage(
+          'Automated clients are not allowed.',
+          'Requests from datacenter, hosting, VPN, AI and bot networks or tools are blocked.'
+        ),
+        403,
+        rejectionHeaders
+      )
+    }
+  }
+
+  const targetUrlState = getTargetUrlState(url)
+
+  if (targetUrlState.kind !== 'absent' && targetUrlState.kind !== 'missing' && targetUrlState.kind !== 'invalid') {
+    log.target = describeTarget(targetUrlState.targetUrl)
+  }
+
+  if (allowedOrigin == null) {
+    log.outcome = 'origin_denied'
+    return publicErrorResponse(request, targetUrlState)
+  }
+
+  const origin = allowedOrigin.origin
+  const corsHeaders = rejectionHeaders
+
+  switch (targetUrlState.kind) {
+    case 'missing':
+      log.outcome = 'bad_request'
+      return textResponse(getMissingUrlMessage(), 400, corsHeaders)
+    case 'invalid':
+      log.outcome = 'bad_request'
+      return textResponse(getInvalidUrlMessage(), 400, corsHeaders)
+    case 'unsupported':
+      log.outcome = 'bad_request'
+      return textResponse(getUnsupportedUrlMessage(), 403, corsHeaders)
+    case 'blocked':
+      log.outcome = 'blocked_target'
+      return textResponse(getBlockedUrlMessage(), 403, corsHeaders)
+    case 'absent':
+    case 'valid':
+      break
+  }
+
+  if (request.method === 'OPTIONS') {
+    log.outcome = 'info'
+    log.reason = 'preflight'
+    return handleOptions(request, corsHeaders)
+  }
+
+  if (!isAllowedMethod(request.method)) {
+    log.outcome = 'bad_request'
+    log.reason = 'method_not_allowed'
+    return createMethodNotAllowedResponse(corsHeaders)
+  }
+
+  if (targetUrlState.kind === 'valid') {
+    if (!hasBrowserFetchMetadata(request, allowedOrigin)) {
+      log.outcome = 'browser_metadata_denied'
       return textResponse(getBrowserMetadataRequiredMessage(), 403, corsHeaders)
     }
 
-    async function handleRequest (request: Request, targetUrl: URL) {
-      const upstreamHeaders = createUpstreamHeaders(request)
-      const hasBody = request.method !== 'GET' && request.method !== 'HEAD'
+    return await proxyRequest(request, targetUrlState.targetUrl, origin, corsHeaders, env, log)
+  }
 
-      let body: ArrayBuffer | null = null
+  log.outcome = 'info'
+  return infoResponse(JSON.stringify({
+    warning: getWarningLine(),
+    usage: PROXY_USAGE_URL,
+    origin
+  }), corsHeaders)
+}
 
-      if (hasBody) {
-        const declaredLength = Number(request.headers.get('Content-Length') ?? '')
+export default {
+  async fetch (request: Request, env: Env): Promise<Response> {
+    const startedAtMs = Date.now()
+    const url = new URL(request.url)
+    // Set by Cloudflare's edge; clients cannot supply their own through a route.
+    const clientIp = request.headers.get('CF-Connecting-IP') ?? ''
+    const network = getClientNetwork(request)
+    const log: RequestLog = { outcome: 'static' }
 
-        if (Number.isFinite(declaredLength) && declaredLength > MAX_REQUEST_BODY_BYTES) {
-          return textResponse(
-            getErrorMessage('Request body too large.'),
-            413,
-            corsHeaders
-          )
-        }
+    let response: Response
 
-        // Buffered rather than streamed so the body can be replayed across a
-        // 307/308 redirect, and so an unbounded upload cannot be relayed.
-        body = await request.arrayBuffer()
-
-        if (body.byteLength > MAX_REQUEST_BODY_BYTES) {
-          return textResponse(
-            getErrorMessage('Request body too large.'),
-            413,
-            corsHeaders
-          )
-        }
-      }
-
-      let currentUrl = targetUrl
-      let currentMethod = request.method
-      let currentBody = body
-
-      for (let hop = 0; hop <= MAX_UPSTREAM_REDIRECTS; hop++) {
-        const upstreamResponse = await fetchUpstream(currentUrl, {
-          method: currentMethod,
-          headers: upstreamHeaders,
-          body: currentBody
-        }, env)
-
-        const location = upstreamResponse.headers.get('Location')
-
-        if (!REDIRECT_STATUSES.has(upstreamResponse.status) || location === null) {
-          return new Response(upstreamResponse.body, {
-            status: upstreamResponse.status,
-            statusText: upstreamResponse.statusText,
-            headers: createDownstreamHeaders(upstreamResponse, origin)
-          })
-        }
-
-        let nextUrl: URL
-
-        try {
-          nextUrl = new URL(location, currentUrl)
-        } catch {
-          return textResponse(
-            getErrorMessage('Upstream returned an invalid redirect.'),
-            502,
-            corsHeaders
-          )
-        }
-
-        // Every hop is revalidated; otherwise a permitted target could redirect
-        // the proxy into a private or reserved host.
-        if (!isAllowedTargetUrl(nextUrl) || isBlockedTargetUrl(nextUrl)) {
-          return textResponse(getBlockedUrlMessage(), 403, corsHeaders)
-        }
-
-        if (upstreamResponse.status === 303 ||
-          ((upstreamResponse.status === 301 || upstreamResponse.status === 302) &&
-            currentMethod === 'POST')) {
-          currentMethod = 'GET'
-          currentBody = null
-          upstreamHeaders.delete('content-type')
-        }
-
-        currentUrl = nextUrl
-      }
-
-      return textResponse(
-        getErrorMessage('Too many redirects from the target URL.'),
-        502,
-        corsHeaders
-      )
+    try {
+      response = await handle(request, env, url, clientIp, network, log)
+    } catch (error) {
+      log.outcome = 'upstream_error'
+      log.reason = String(error).slice(0, 300)
+      response = textResponse('Internal error.', 500)
     }
 
-    if (targetUrlState.kind === 'valid') {
-      const { targetUrl } = targetUrlState
+    response.headers.set('X-Robots-Tag', X_ROBOTS_TAG)
+    writeRequestLog(parseLogLevel(env.LOG_LEVEL), request, url, clientIp, network, response.status, startedAtMs, log)
 
-      return await handleRequest(request, targetUrl)
-    }
-
-    const requesterInfo = JSON.stringify({
-      warning: getWarningLine(),
-      usage: PROXY_USAGE_URL,
-      origin
-    })
-
-    return infoResponse(requesterInfo)
+    return response
   }
 }
